@@ -30,7 +30,7 @@
  //
 --- /dev/null
 +++ b/bsd/dev/guamna_emmc.c
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,499 @@
 +/*
 + * GUAMNA internal eMMC root device (SDHCI MSM v5, 0x04744000, PIO mode).
 + *
@@ -52,16 +52,17 @@
 +#include <sys/conf.h>
 +#include <sys/buf.h>
 +#include <sys/disk.h>
-+#include <sys/uio.h>
 +#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
 +#include <kern/locks.h>
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
 +#include <miscfs/devfs/devfs.h>
++#include <libkern/libkern.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
-+extern int bdevsw_add(int, const struct bdevsw *);
-+extern int cdevsw_add(int, const struct cdevsw *);
 +int guamna_emmc_rootdev(dev_t *dev);
 +
 +#define EMMC_HC_PA		0x04744000UL
@@ -182,6 +183,7 @@
 +	}
 +	ge_wr32(SDHCI_INT_STATUS, 0xffffffffU);
 +	ge_wr32(SDHCI_ARGUMENT, EMMC_RCA << 16);
++	ge_wr16(SDHCI_TRANSFER_MODE, 0);
 +	ge_wr16(SDHCI_COMMAND, (13U << 8) | SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX);
 +	int err = ge_wait_int(SDHCI_INT_RESPONSE, &st);
 +	if (err) {
@@ -214,6 +216,7 @@
 +	ge_wr16(SDHCI_COMMAND, (cmd_idx << 8) | SDHCI_CMD_DATA |
 +	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX);
 +
++	/* Check SDHCI_TRANSFER_MODE / COMMAND ordering; clear residual status first. */
 +	uint32_t st = 0;
 +	int err = ge_wait_int(SDHCI_INT_RESPONSE, &st);
 +	if (err) {
@@ -237,9 +240,14 @@
 +			}
 +		}
 +	}
++	/* For multi-block transfers with AUTO_CMD12, also ensure CMD_INHIBIT clears. */
 +	err = ge_wait_int(SDHCI_INT_DATA_END, &st);
 +	if (err) {
 +		return err;
++	}
++	if (count > 1) {
++		(void)ge_wait_mask(SDHCI_PRESENT_STATE,
++		    SDHCI_STATE_CMD_INHIBIT | SDHCI_STATE_DAT_INHIBIT, 0, 1000000U);
 +	}
 +	if (write) {
 +		/* Wait until card returns to TRAN state (4). */
@@ -253,10 +261,13 @@
 +	return 0;
 +}
 +
++/* Static GPT scratch buffer: avoids overflowing the 16 KiB ARM64 kernel stack. */
++static uint8_t ge_gpt_buf[GPT_BUF_SECTORS * EMMC_SECTOR];
++
 +static int
 +ge_find_gpt(const char *want)
 +{
-+	uint8_t gpt[GPT_BUF_SECTORS * EMMC_SECTOR];
++	uint8_t *gpt = ge_gpt_buf;
 +	int err = ge_pio_rw(1, 1, gpt, false);
 +	if (err) {
 +		return err;
@@ -381,6 +392,11 @@
 +	case DKIOCGETBLOCKSIZE:
 +		*(uint32_t *)data = EMMC_SECTOR;
 +		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*(uint32_t *)data = EMMC_SECTOR;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		return (*(uint32_t *)data == EMMC_SECTOR) ? 0 : EINVAL;
 +	case DKIOCGETBLOCKCOUNT:
 +		*(uint64_t *)data = ge.nblocks;
 +		return 0;
@@ -389,13 +405,23 @@
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
 +	case DKIOCGETMAXBLOCKCOUNTWRITE:
-+		*(uint64_t *)data = 128;
++		*(uint64_t *)data = ge.writable ? 128 : (cmd == DKIOCGETMAXBLOCKCOUNTREAD ? 128 : 0);
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*(uint64_t *)data = 1;
 +		return 0;
 +	case DKIOCSYNCHRONIZECACHE:
 +		return 0;
 +	default:
 +		return ENOTTY;
 +	}
++}
++
++static int
++ge_psize(__unused dev_t dev)
++{
++	return ge.ready ? (int)MIN(ge.nblocks, (uint64_t)INT_MAX) : -1;
 +}
 +
 +static int
@@ -419,7 +445,7 @@
 +	.d_strategy = ge_strategy,
 +	.d_ioctl    = ge_ioctl,
 +	.d_dump     = eno_dump,
-+	.d_psize    = eno_psize,
++	.d_psize    = ge_psize,
 +	.d_type     = D_DISK,
 +};
 +
@@ -486,7 +512,13 @@
 +	ge.lck_grp = lck_grp_alloc_init("guamna_emmc", LCK_GRP_ATTR_NULL);
 +	ge.mtx = lck_mtx_alloc_init(ge.lck_grp, LCK_ATTR_NULL);
 +	ge.bmajor = bdevsw_add(-1, &ge_bdevsw);
-+	ge.cmajor = cdevsw_add(-1, &ge_cdevsw);
++	if (ge.bmajor < 0) {
++		return ENOMEM;
++	}
++	ge.cmajor = cdevsw_add_with_bdev(-1, &ge_cdevsw, ge.bmajor);
++	if (ge.cmajor < 0) {
++		return ENOMEM;
++	}
 +	ge.bdev = makedev(ge.bmajor, 0);
 +	devfs_make_node(ge.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
 +	devfs_make_node(makedev(ge.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
