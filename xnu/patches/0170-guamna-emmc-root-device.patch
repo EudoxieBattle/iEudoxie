@@ -1,0 +1,500 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,7 @@
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/guamna_emmc.c			standard
+ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -780,6 +780,21 @@
+ 		*oflags = 0;
+ 		goto iofrootx;
+ 	}
++	if (strcmp(rdBootVar, "emmcroot0") == 0) {
++		extern int guamna_emmc_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int emmc_error = guamna_emmc_rootdev(root);
++		if (emmc_error) {
++			panic("IOFindBSDRoot: GUAMNA eMMC root %s unavailable: %d", rdBootVar, emmc_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
+ #endif
+ 
+ //
+--- /dev/null
++++ b/bsd/dev/guamna_emmc.c
+@@ -0,0 +1,467 @@
++/*
++ * GUAMNA internal eMMC root device (SDHCI MSM v5, 0x04744000, PIO mode).
++ *
++ * Reuses the exact GPT-lookup + bdevsw/cdevsw root-device pattern of
++ * bsd/dev/sweet_ufs.c. Exposes GPT partition "userdata" (boot-arg emmcroot=,
++ * default "userdata") as BSD disk emmcroot0 / remmcroot0 with native 512-byte
++ * sectors. Writes are REFUSED unless boot-arg emmcrw=1 is set, and every write
++ * is strictly bounds-checked against [first_lba, first_lba + nblocks).
++ *
++ * Warm-init only: relies on ABL/fastboot leaving PM6125 eMMC rails powered
++ * and pinmux configured (verified in work/wp81-emmc/qcom_init.h).
++ *
++ * Status: DRAFT — integrate as XNU patch 0170 on top of AdyaGMD/ios-spes and
++ * compile in GitHub Actions macos-15 (Xcode 15.4). NOT yet compiled or tested.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/buf.h>
++#include <sys/disk.h>
++#include <sys/uio.h>
++#include <sys/errno.h>
++#include <kern/locks.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <miscfs/devfs/devfs.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int bdevsw_add(int, const struct bdevsw *);
++extern int cdevsw_add(int, const struct cdevsw *);
++int guamna_emmc_rootdev(dev_t *dev);
++
++#define EMMC_HC_PA		0x04744000UL
++#define EMMC_HC_SIZE		0x1000UL
++#define EMMC_CQE_PA		0x04745000UL
++#define EMMC_CQE_SIZE		0x1000UL
++#define EMMC_SECTOR		512U
++
++/* Standard SDHCI register offsets */
++#define SDHCI_BLOCK_SIZE	0x04
++#define SDHCI_BLOCK_COUNT	0x06
++#define SDHCI_ARGUMENT		0x08
++#define SDHCI_TRANSFER_MODE	0x0c
++#define SDHCI_COMMAND		0x0e
++#define SDHCI_RESPONSE		0x10
++#define SDHCI_BUFFER		0x20
++#define SDHCI_PRESENT_STATE	0x24
++#define SDHCI_POWER_CONTROL	0x29
++#define SDHCI_CLOCK_CONTROL	0x2c
++#define SDHCI_INT_STATUS	0x30
++#define SDHCI_INT_ENABLE	0x34
++#define SDHCI_SIGNAL_ENABLE	0x38
++#define SDHCI_CAPABILITIES	0x40
++
++#define SDHCI_INT_RESPONSE	(1U << 0)
++#define SDHCI_INT_DATA_END	(1U << 1)
++#define SDHCI_INT_SPACE_AVAIL	(1U << 4)
++#define SDHCI_INT_DATA_AVAIL	(1U << 5)
++#define SDHCI_INT_ERROR		(1U << 15)
++#define SDHCI_INT_ERR_MASK	0xffff8000U
++
++#define SDHCI_TRNS_STOP_CMD12	(1U << 2)
++#define SDHCI_TRNS_READ		(1U << 4)
++#define SDHCI_TRNS_MULTI	(1U << 5)
++
++#define SDHCI_CMD_RESP_SHORT	0x02U
++#define SDHCI_CMD_CRC		0x08U
++#define SDHCI_CMD_INDEX		0x10U
++#define SDHCI_CMD_DATA		0x20U
++
++#define SDHCI_STATE_CMD_INHIBIT	(1U << 0)
++#define SDHCI_STATE_DAT_INHIBIT	(1U << 1)
++
++/* Qualcomm SDHCI MSM v5 vendor offsets */
++#define MSM_PWR_STATUS		0x240
++#define MSM_PWR_CTRL		0x24c
++#define CQE_CFG			0x08
++
++#define EMMC_RCA		1U
++#define GPT_BUF_SECTORS		64U	/* 32 KiB for GPT header + entries */
++
++static struct {
++	vm_offset_t regs;
++	vm_offset_t cqe;
++	uint64_t first_lba;
++	uint64_t nblocks;
++	bool writable;
++	bool ready;
++	int bmajor, cmajor;
++	dev_t bdev;
++	lck_grp_t *lck_grp;
++	lck_mtx_t *mtx;
++} ge;
++
++static inline uint32_t ge_rd32(uint32_t o) { return *(volatile uint32_t *)(ge.regs + o); }
++static inline uint16_t ge_rd16(uint32_t o) { return *(volatile uint16_t *)(ge.regs + o); }
++static inline uint8_t  ge_rd8(uint32_t o)  { return *(volatile uint8_t *)(ge.regs + o); }
++static inline void ge_wr32(uint32_t o, uint32_t v)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(ge.regs + o) = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++static inline void ge_wr16(uint32_t o, uint16_t v)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint16_t *)(ge.regs + o) = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static int
++ge_wait_mask(uint32_t reg, uint32_t mask, uint32_t want, uint32_t loops)
++{
++	for (uint32_t i = 0; i < loops; i++) {
++		if ((ge_rd32(reg) & mask) == want) {
++			return 0;
++		}
++	}
++	return ETIMEDOUT;
++}
++
++static int
++ge_wait_int(uint32_t want, uint32_t *out)
++{
++	for (uint32_t i = 0; i < 5000000U; i++) {
++		uint32_t st = ge_rd32(SDHCI_INT_STATUS);
++		if (st & SDHCI_INT_ERR_MASK) {
++			*out = st;
++			ge_wr32(SDHCI_INT_STATUS, st);
++			return EIO;
++		}
++		if (st & want) {
++			*out = st;
++			ge_wr32(SDHCI_INT_STATUS, st & want);
++			return 0;
++		}
++	}
++	*out = ge_rd32(SDHCI_INT_STATUS);
++	return ETIMEDOUT;
++}
++
++static int
++ge_cmd_status(uint32_t *resp)
++{
++	uint32_t st = 0;
++	if (ge_wait_mask(SDHCI_PRESENT_STATE, SDHCI_STATE_CMD_INHIBIT, 0, 1000000U)) {
++		return EBUSY;
++	}
++	ge_wr32(SDHCI_INT_STATUS, 0xffffffffU);
++	ge_wr32(SDHCI_ARGUMENT, EMMC_RCA << 16);
++	ge_wr16(SDHCI_COMMAND, (13U << 8) | SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX);
++	int err = ge_wait_int(SDHCI_INT_RESPONSE, &st);
++	if (err) {
++		return err;
++	}
++	*resp = ge_rd32(SDHCI_RESPONSE);
++	return 0;
++}
++
++static int
++ge_pio_rw(uint64_t lba, uint32_t count, void *buf, bool write)
++{
++	if (lba > UINT32_MAX || count == 0 || count > 256U) {
++		return EINVAL;
++	}
++	if (ge_wait_mask(SDHCI_PRESENT_STATE, SDHCI_STATE_CMD_INHIBIT | SDHCI_STATE_DAT_INHIBIT, 0, 2000000U)) {
++		return EBUSY;
++	}
++	ge_wr32(SDHCI_INT_STATUS, 0xffffffffU);
++	ge_wr16(SDHCI_BLOCK_SIZE, EMMC_SECTOR);
++	ge_wr16(SDHCI_BLOCK_COUNT, (uint16_t)count);
++	ge_wr32(SDHCI_ARGUMENT, (uint32_t)lba);
++
++	uint16_t tmode = write ? 0 : SDHCI_TRNS_READ;
++	uint8_t cmd_idx = write ? (count > 1 ? 25U : 24U) : (count > 1 ? 18U : 17U);
++	if (count > 1) {
++		tmode |= SDHCI_TRNS_MULTI | SDHCI_TRNS_STOP_CMD12;
++	}
++	ge_wr16(SDHCI_TRANSFER_MODE, tmode);
++	ge_wr16(SDHCI_COMMAND, (cmd_idx << 8) | SDHCI_CMD_DATA |
++	    SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC | SDHCI_CMD_INDEX);
++
++	uint32_t st = 0;
++	int err = ge_wait_int(SDHCI_INT_RESPONSE, &st);
++	if (err) {
++		return err;
++	}
++
++	uint32_t *w = (uint32_t *)buf;
++	uint32_t want = write ? SDHCI_INT_SPACE_AVAIL : SDHCI_INT_DATA_AVAIL;
++	for (uint32_t s = 0; s < count; s++) {
++		err = ge_wait_int(want, &st);
++		if (err) {
++			return err;
++		}
++		if (write) {
++			for (uint32_t i = 0; i < EMMC_SECTOR / 4; i++) {
++				ge_wr32(SDHCI_BUFFER, *w++);
++			}
++		} else {
++			for (uint32_t i = 0; i < EMMC_SECTOR / 4; i++) {
++				*w++ = ge_rd32(SDHCI_BUFFER);
++			}
++		}
++	}
++	err = ge_wait_int(SDHCI_INT_DATA_END, &st);
++	if (err) {
++		return err;
++	}
++	if (write) {
++		/* Wait until card returns to TRAN state (4). */
++		for (uint32_t i = 0; i < 100000U; i++) {
++			uint32_t r = 0;
++			if (ge_cmd_status(&r) == 0 && ((r >> 9) & 0xfU) == 4U) {
++				break;
++			}
++		}
++	}
++	return 0;
++}
++
++static int
++ge_find_gpt(const char *want)
++{
++	uint8_t gpt[GPT_BUF_SECTORS * EMMC_SECTOR];
++	int err = ge_pio_rw(1, 1, gpt, false);
++	if (err) {
++		return err;
++	}
++	if (memcmp(gpt, "EFI PART", 8) != 0) {
++		printf("GUAMNA EMMC: no GPT signature\n");
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, gpt + 72, 8);
++	memcpy(&nent, gpt + 80, 4);
++	memcpy(&esz, gpt + 84, 4);
++	if (esz != 128 || nent == 0) {
++		return ENXIO;
++	}
++	uint32_t sectors = (nent * esz + EMMC_SECTOR - 1) / EMMC_SECTOR;
++	if (sectors > GPT_BUF_SECTORS) {
++		sectors = GPT_BUF_SECTORS;
++	}
++	err = ge_pio_rw(entry_lba, sectors, gpt, false);
++	if (err) {
++		return err;
++	}
++	for (uint32_t i = 0; i < nent && (i + 1) * esz <= sectors * EMMC_SECTOR; i++) {
++		const uint8_t *e = gpt + i * esz;
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | (e[57 + 2 * c] << 8));
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first) {
++			return ENXIO;
++		}
++		ge.first_lba = first;
++		ge.nblocks = last - first + 1;
++		return 0;
++	}
++	printf("GUAMNA EMMC: partition \"%s\" not found\n", want);
++	return ENOENT;
++}
++
++static int
++ge_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!ge.ready) {
++		return ENXIO;
++	}
++	if ((flags & FWRITE) && !ge.writable) {
++		return EROFS;
++	}
++	return 0;
++}
++
++static int
++ge_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++ge_strategy(buf_t bp)
++{
++	uint64_t lba = (uint64_t)buf_blkno(bp);
++	uint32_t bcount = (uint32_t)buf_count(bp);
++	uint32_t nsec = bcount / EMMC_SECTOR;
++	bool write = !(buf_flags(bp) & B_READ);
++
++	if ((bcount % EMMC_SECTOR) != 0 || lba >= ge.nblocks || nsec > ge.nblocks - lba) {
++		buf_seterror(bp, EINVAL);
++		buf_biodone(bp);
++		return;
++	}
++	if (write && !ge.writable) {
++		buf_seterror(bp, EROFS);
++		buf_biodone(bp);
++		return;
++	}
++	caddr_t addr = NULL;
++	if (buf_map(bp, &addr) != 0 || addr == NULL) {
++		buf_seterror(bp, EIO);
++		buf_biodone(bp);
++		return;
++	}
++	lck_mtx_lock(ge.mtx);
++	uint64_t abs_lba = ge.first_lba + lba;
++	int err = 0;
++	uint32_t done = 0;
++	while (done < nsec && err == 0) {
++		uint32_t chunk = nsec - done;
++		if (chunk > 128U) {
++			chunk = 128U;
++		}
++		err = ge_pio_rw(abs_lba + done, chunk, addr + done * EMMC_SECTOR, write);
++		done += chunk;
++	}
++	lck_mtx_unlock(ge.mtx);
++	buf_unmap(bp);
++	if (err) {
++		buf_seterror(bp, err);
++	} else {
++		buf_setresid(bp, 0);
++	}
++	buf_biodone(bp);
++}
++
++static int
++ge_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*(uint32_t *)data = EMMC_SECTOR;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*(uint64_t *)data = ge.nblocks;
++		return 0;
++	case DKIOCISWRITABLE:
++		*(uint32_t *)data = ge.writable ? 1 : 0;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*(uint64_t *)data = 128;
++		return 0;
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++ge_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(ge_strategy, NULL, dev, B_READ, minphys, uio, EMMC_SECTOR);
++}
++
++static int
++ge_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!ge.writable) {
++		return EROFS;
++	}
++	return physio(ge_strategy, NULL, dev, B_WRITE, minphys, uio, EMMC_SECTOR);
++}
++
++static const struct bdevsw ge_bdevsw = {
++	.d_open     = ge_open,
++	.d_close    = ge_close,
++	.d_strategy = ge_strategy,
++	.d_ioctl    = ge_ioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = eno_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw ge_cdevsw = {
++	.d_open     = ge_open,
++	.d_close    = ge_close,
++	.d_read     = ge_read,
++	.d_write    = ge_write,
++	.d_ioctl    = ge_ioctl,
++	.d_stop     = eno_stop,
++	.d_reset    = eno_reset,
++	.d_ttys     = NULL,
++	.d_select   = eno_select,
++	.d_mmap     = eno_mmap,
++	.d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type     = D_DISK,
++};
++
++int
++guamna_emmc_rootdev(dev_t *dev)
++{
++	if (ge.ready) {
++		*dev = ge.bdev;
++		return 0;
++	}
++	ge.regs = ml_io_map(EMMC_HC_PA, EMMC_HC_SIZE);
++	ge.cqe  = ml_io_map(EMMC_CQE_PA, EMMC_CQE_SIZE);
++	if (!ge.regs || !ge.cqe) {
++		return ENOMEM;
++	}
++	/* Warm-init check: must be powered, clocked, CQE disabled. */
++	uint8_t pwr = ge_rd8(SDHCI_POWER_CONTROL);
++	uint16_t clk = ge_rd16(SDHCI_CLOCK_CONTROL);
++	uint32_t cqe_cfg = *(volatile uint32_t *)(ge.cqe + CQE_CFG);
++	printf("GUAMNA EMMC: caps=0x%08x pwr=0x%02x clk=0x%04x cqe=0x%08x\n",
++	    ge_rd32(SDHCI_CAPABILITIES), pwr, clk, cqe_cfg);
++	if (!(pwr & 1U) || (clk & 7U) != 7U || (cqe_cfg & 1U)) {
++		printf("GUAMNA EMMC: host not warm-initialized cleanly\n");
++		return ENXIO;
++	}
++	/* Keep interrupts polled (never rely on unhandled GIC SPI). */
++	ge_wr32(SDHCI_SIGNAL_ENABLE, 0);
++	ge_wr32(SDHCI_INT_ENABLE, 0x00000033U | SDHCI_INT_ERR_MASK);
++
++	uint32_t status = 0;
++	int err = ge_cmd_status(&status);
++	if (err || (status & 0xfdffe008U) || ((status >> 9) & 0xfU) != 4U) {
++		printf("GUAMNA EMMC: CMD13 err=%d status=0x%08x\n", err, status);
++		return EIO;
++	}
++
++	char want[64] = "userdata";
++	(void)PE_parse_boot_argn("emmcroot", want, sizeof(want));
++	err = ge_find_gpt(want);
++	if (err) {
++		return err;
++	}
++	int rw = 0;
++	(void)PE_parse_boot_argn("emmcrw", &rw, sizeof(rw));
++	ge.writable = (rw == 1);
++
++	ge.lck_grp = lck_grp_alloc_init("guamna_emmc", LCK_GRP_ATTR_NULL);
++	ge.mtx = lck_mtx_alloc_init(ge.lck_grp, LCK_ATTR_NULL);
++	ge.bmajor = bdevsw_add(-1, &ge_bdevsw);
++	ge.cmajor = cdevsw_add(-1, &ge_cdevsw);
++	ge.bdev = makedev(ge.bmajor, 0);
++	devfs_make_node(ge.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
++	devfs_make_node(makedev(ge.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++	ge.ready = true;
++	*dev = ge.bdev;
++	printf("GUAMNA EMMC: %s LBA 0x%llx+0x%llx (%llu MiB) %s\n",
++	    want, ge.first_lba, ge.nblocks, (ge.nblocks * EMMC_SECTOR) >> 20,
++	    ge.writable ? "read-write" : "read-only");
++	return 0;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
